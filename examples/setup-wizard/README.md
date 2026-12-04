@@ -9,15 +9,22 @@ Parameter Store, where the Lambda functions read them at runtime.
 > **Note:** This example is essentially identical to the
 > [`with-ssm`](../with-ssm) example — both read GitHub App credentials from SSM
 > Parameter Store by ARN. The only difference is that this example enables the
-> setup wizard (`installer_config.enabled = true`) to *create* those SSM
+> setup wizard (`installer_config.enabled = true`) to _create_ those SSM
 > parameters for you via a web UI. Once setup is complete, the running
 > configuration is equivalent to `with-ssm`.
+
+The wizard builds its callback and webhook URLs from the request host, so it
+needs a custom domain: the REST API's own URL includes its stage (`/default`).
+The ACM certificate must be in the same region as the API.
 
 ## Usage
 
 ```sh
 terraform init
-terraform apply
+terraform apply \
+  -var 'domain_name=sts.example.com' \
+  -var 'certificate_arn=arn:aws:acm:us-east-1:123456789:certificate/...' \
+  -var 'zone_id=Z0123456789'
 ```
 
 After `terraform apply`:
@@ -30,10 +37,13 @@ After `terraform apply`:
 
 ## Inputs
 
-| Name         | Description                                                     | Type     | Default       |
-| ------------ | --------------------------------------------------------------- | -------- | ------------- |
-| `aws_region` | AWS region to deploy resources into.                            | `string` | `"us-east-1"` |
-| `github_org` | GitHub organization to create the App under (empty = personal). | `string` | `""`          |
+| Name              | Description                                                     | Type     | Default       |
+| ----------------- | --------------------------------------------------------------- | -------- | ------------- |
+| `aws_region`      | AWS region to deploy resources into.                            | `string` | `"us-east-1"` |
+| `github_org`      | GitHub organization to create the App under (empty = personal). | `string` | `""`          |
+| `domain_name`     | Hostname for the STS.                                           | `string` | n/a           |
+| `certificate_arn` | ACM certificate for the hostname.                               | `string` | n/a           |
+| `zone_id`         | Route 53 hosted zone ID for the alias record.                   | `string` | `""`          |
 
 ## Outputs
 

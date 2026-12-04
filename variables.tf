@@ -88,11 +88,12 @@ variable "github_app_config" {
 variable "sts_config" {
   description = "STS service configuration."
   type = object({
-    domain          = optional(string, "")       # Custom domain for audience validation. If empty, uses API Gateway endpoint hostname.
-    org_policy_repo = optional(string, "")       # Repository holding org-scoped trust policies. If empty, uses `.github`.
-    policy_dir      = optional(string, "")       # Directory holding trust policies. If empty, uses `.github/chainguard`.
-    allowed_issuers = optional(list(string), []) # OIDC issuers allowed to exchange tokens. If empty, any issuer a policy names.
-    require_app_pin = optional(bool, false)      # Refuse trust policies that do not pin this app with `app` or `app_pattern`.
+    domain             = optional(string, "")       # Domain for audience validation. If empty, uses the custom domain, else the REST API endpoint hostname.
+    additional_domains = optional(list(string), []) # More domains accepted as the audience, such as a previous hostname while callers move.
+    org_policy_repo    = optional(string, "")       # Repository holding org-scoped trust policies. If empty, uses `.github`.
+    policy_dir         = optional(string, "")       # Directory holding trust policies. If empty, uses `.github/chainguard`.
+    allowed_issuers    = optional(list(string), []) # OIDC issuers allowed to exchange tokens. If empty, any issuer a policy names.
+    require_app_pin    = optional(bool, false)      # Refuse trust policies that do not pin this app with `app` or `app_pattern`.
   })
   default = {}
 }
@@ -110,12 +111,40 @@ variable "webhook_config" {
 # -------------------------------------------------------------- api gateway ---
 
 variable "api_gateway_config" {
-  description = "Configuration for the API Gateway HTTP API."
+  description = "Configuration for the API Gateway REST API."
   type = object({
-    enabled    = optional(bool, true)
-    stage_name = optional(string, "$default")
+    enabled              = optional(bool, true)
+    stage_name           = optional(string, "$default")                                # Stage of the legacy HTTP API. The REST API stage is `default`.
+    security_policy      = optional(string, "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09") # TLS security policy for the REST API and custom domain.
+    endpoint_access_mode = optional(string, "BASIC")                                   # Endpoint access mode for the security policy: BASIC or STRICT.
   })
   default = {}
+
+  validation {
+    condition     = contains(["BASIC", "STRICT"], var.api_gateway_config.endpoint_access_mode)
+    error_message = "api_gateway_config.endpoint_access_mode must be BASIC or STRICT."
+  }
+}
+
+variable "custom_domain_config" {
+  description = "Custom domain for the REST API. When set, the execute-api endpoint is disabled and the domain is the default STS domain."
+  type = object({
+    domain_name     = optional(string, "") # Hostname, e.g. `sts.example.com`. Empty means no custom domain.
+    certificate_arn = optional(string, "") # ACM certificate ARN for the hostname, in the module's region.
+    zone_id         = optional(string, "") # Route 53 hosted zone ID for an alias record. Empty means DNS is managed elsewhere.
+  })
+  default = {}
+
+  validation {
+    condition     = var.custom_domain_config.domain_name == "" || var.custom_domain_config.certificate_arn != ""
+    error_message = "custom_domain_config.certificate_arn is required when domain_name is set."
+  }
+}
+
+variable "http_api_enabled" {
+  description = "Keep the legacy API Gateway HTTP API next to the REST API so callers can move to the new URL before it is removed. Its hostname is accepted as an STS audience while enabled."
+  type        = bool
+  default     = false
 }
 
 # ---------------------------------------------------------------- installer ---
@@ -157,7 +186,7 @@ variable "installer_config" {
 }
 
 variable "api_gateway_cors_config" {
-  description = "CORS configuration for API Gateway. Set allow_origins to restrict cross-origin access."
+  description = "CORS configuration for the legacy HTTP API (`http_api_enabled`). The REST API sets no CORS headers."
   type = object({
     allow_origins = optional(list(string), ["*"])
     allow_methods = optional(list(string), ["POST", "GET", "OPTIONS"])

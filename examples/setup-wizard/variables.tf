@@ -9,3 +9,19 @@ variable "github_org" {
   type        = string
   default     = ""
 }
+
+variable "domain_name" {
+  description = "Hostname for the STS, e.g. sts.example.com."
+  type        = string
+}
+
+variable "certificate_arn" {
+  description = "ARN of an ACM certificate for the hostname, in aws_region."
+  type        = string
+}
+
+variable "zone_id" {
+  description = "Route 53 hosted zone ID for the alias record. Leave empty to manage DNS elsewhere."
+  type        = string
+  default     = ""
+}

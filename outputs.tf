@@ -77,33 +77,48 @@ output "cloudwatch_log_group_webhook_arn" {
 # -------------------------------------------------------------- api gateway ---
 
 output "api_gateway_id" {
-  description = "ID of the API Gateway HTTP API"
-  value       = try(aws_apigatewayv2_api.this[0].id, null)
+  description = "ID of the API Gateway REST API"
+  value       = try(aws_api_gateway_rest_api.this[0].id, null)
 }
 
 output "api_gateway_arn" {
-  description = "ARN of the API Gateway HTTP API"
-  value       = try(aws_apigatewayv2_api.this[0].arn, null)
+  description = "ARN of the API Gateway REST API"
+  value       = try(aws_api_gateway_rest_api.this[0].arn, null)
 }
 
 output "api_gateway_endpoint" {
-  description = "Base URL of the API Gateway"
-  value       = try(aws_apigatewayv2_api.this[0].api_endpoint, null)
+  description = "Base URL of the API Gateway REST API: the custom domain URL when set, otherwise the stage invoke URL"
+  value       = local.api_base_url
 }
 
 output "api_gateway_execution_arn" {
-  description = "Execution ARN of the API Gateway HTTP API"
-  value       = try(aws_apigatewayv2_api.this[0].execution_arn, null)
+  description = "Execution ARN of the API Gateway REST API"
+  value       = try(aws_api_gateway_rest_api.this[0].execution_arn, null)
+}
+
+output "custom_domain_regional_domain_name" {
+  description = "Regional domain name to alias the custom domain to when DNS is managed elsewhere"
+  value       = try(aws_api_gateway_domain_name.this[0].regional_domain_name, null)
+}
+
+output "custom_domain_regional_zone_id" {
+  description = "Hosted zone ID of the custom domain's regional domain name"
+  value       = try(aws_api_gateway_domain_name.this[0].regional_zone_id, null)
+}
+
+output "http_api_endpoint" {
+  description = "Base URL of the legacy API Gateway HTTP API (only when http_api_enabled is true)"
+  value       = try(aws_apigatewayv2_api.this[0].api_endpoint, null)
 }
 
 output "sts_url" {
   description = "Full URL for STS token exchange endpoint"
-  value       = try("${trimsuffix(aws_apigatewayv2_stage.this[0].invoke_url, "/")}/sts/exchange", null)
+  value       = try("${local.api_base_url}/sts/exchange", null)
 }
 
 output "webhook_url" {
   description = "Full webhook URL to configure in GitHub App settings"
-  value       = try("${trimsuffix(aws_apigatewayv2_stage.this[0].invoke_url, "/")}/webhook", null)
+  value       = try("${local.api_base_url}/webhook", null)
 }
 
 output "webhook_secret" {
@@ -119,14 +134,19 @@ output "sts_domain" {
   value       = local.sts_domain
 }
 
+output "sts_additional_domains" {
+  description = "More domains accepted as the token audience, including the legacy HTTP API hostname while http_api_enabled is true"
+  value       = local.sts_additional_domains
+}
+
 # ---------------------------------------------------------------- installer ---
 
 output "setup_url" {
   description = "URL for the setup wizard (only available when installer is enabled)"
-  value       = var.installer_config.enabled ? try("${trimsuffix(aws_apigatewayv2_stage.this[0].invoke_url, "/")}/setup", null) : null
+  value       = var.installer_config.enabled ? try("${local.api_base_url}/setup", null) : null
 }
 
 output "healthz_url" {
   description = "URL for health check endpoint"
-  value       = try("${trimsuffix(aws_apigatewayv2_stage.this[0].invoke_url, "/")}/healthz", null)
+  value       = try("${local.api_base_url}/healthz", null)
 }
