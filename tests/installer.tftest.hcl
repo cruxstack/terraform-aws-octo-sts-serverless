@@ -1,9 +1,11 @@
 mock_provider "aws" {
   mock_data "aws_caller_identity" { defaults = { account_id = "123456789012" } }
   mock_data "aws_region" { defaults = { region = "us-east-1", name = "us-east-1" } }
-  mock_data "aws_partition" { defaults = { partition = "aws" } }
+  mock_data "aws_partition" { defaults = { partition = "aws", dns_suffix = "amazonaws.com" } }
   mock_data "aws_iam_policy_document" { defaults = { json = "{}" } }
   mock_resource "aws_apigatewayv2_api" { defaults = { api_endpoint = "https://abc.execute-api.us-east-1.amazonaws.com", id = "abc", execution_arn = "arn:aws:execute-api:us-east-1:123456789012:abc" } }
+  mock_resource "aws_api_gateway_rest_api" { defaults = { id = "rest123", execution_arn = "arn:aws:execute-api:us-east-1:123456789012:rest123" } }
+  mock_resource "aws_api_gateway_stage" { defaults = { invoke_url = "https://rest123.execute-api.us-east-1.amazonaws.com/default" } }
   mock_resource "aws_iam_role" { defaults = { arn = "arn:aws:iam::123456789012:role/t" } }
   mock_resource "aws_cloudwatch_log_group" { defaults = { arn = "arn:aws:logs:us-east-1:123456789012:log-group:t" } }
 }
@@ -26,7 +28,7 @@ run "installer_enabled" {
     error_message = "enabled: app id should come from the prefix"
   }
   assert {
-    condition     = length(aws_apigatewayv2_route.setup) == 1 && length(aws_apigatewayv2_route.callback) == 1
+    condition     = alltrue([for p in ["/setup", "/setup/{proxy+}", "/callback"] : contains(keys(local.rest_api_paths), p)])
     error_message = "enabled: setup routes should exist"
   }
   assert {
@@ -57,7 +59,7 @@ run "installer_disabled_keeps_ssm_credentials" {
     error_message = "disabled: installer env should be off"
   }
   assert {
-    condition     = length(aws_apigatewayv2_route.setup) == 0 && length(aws_apigatewayv2_route.setup_proxy) == 0 && length(aws_apigatewayv2_route.callback) == 0
+    condition     = !anytrue([for p in ["/setup", "/setup/{proxy+}", "/callback"] : contains(keys(local.rest_api_paths), p)])
     error_message = "disabled: setup routes should be removed"
   }
   assert {

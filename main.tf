@@ -19,6 +19,7 @@ locals {
   aws_account_id  = data.aws_caller_identity.current.account_id
   aws_region_name = data.aws_region.current.region
   aws_partition   = data.aws_partition.current.partition
+  aws_dns_suffix  = data.aws_partition.current.dns_suffix
 
   ssm_credentials = var.installer_config.enabled || (var.installer_config.ssm_parameter_prefix != "" && var.github_app_config.app_id == "")
 
@@ -29,9 +30,15 @@ locals {
   )
 
   sts_domain = var.sts_config.domain != "" ? var.sts_config.domain : (
-    local.enabled && var.api_gateway_config.enabled ?
-    replace(aws_apigatewayv2_api.this[0].api_endpoint, "https://", "") : ""
+    local.domain_enabled ? var.custom_domain_config.domain_name : (
+      local.api_enabled ? "${aws_api_gateway_rest_api.this[0].id}.execute-api.${local.aws_region_name}.${local.aws_dns_suffix}" : ""
+    )
   )
+
+  sts_additional_domains = distinct(compact(concat(
+    var.sts_config.additional_domains,
+    local.http_api_enabled ? [replace(aws_apigatewayv2_api.this[0].api_endpoint, "https://", "")] : [],
+  )))
 
   ssm_arn_prefix = "arn:${local.aws_partition}:ssm:${local.aws_region_name}:${local.aws_account_id}:parameter${var.installer_config.ssm_parameter_prefix}"
 
@@ -59,6 +66,7 @@ locals {
   lambda_env_sts = merge(local.lambda_env_common, local.lambda_env_policy, { for k, v in {
     OCTOSTS_ALLOWED_ISSUERS = join(",", var.sts_config.allowed_issuers)
     OCTOSTS_REQUIRE_APP_PIN = var.sts_config.require_app_pin ? "true" : ""
+    STS_ADDITIONAL_DOMAINS  = join(",", local.sts_additional_domains)
     } : k => v if v != "" }, {
     STS_DOMAIN                   = local.sts_domain
     GITHUB_APP_INSTALLER_ENABLED = tostring(var.installer_config.enabled)
@@ -142,7 +150,7 @@ resource "buildkit_artifact" "webhook" {
 resource "aws_lambda_function" "sts" {
   count = local.enabled ? 1 : 0
 
-  function_name                  = "${module.this.id}-sts"
+  function_name                  = local.lambda_function_names.sts
   description                    = "Octo-STS - Security Token Service for GitHub App token exchange"
   role                           = aws_iam_role.lambda[0].arn
   handler                        = "bootstrap"
@@ -171,7 +179,7 @@ resource "aws_lambda_function" "sts" {
 resource "aws_lambda_function" "webhook" {
   count = local.enabled ? 1 : 0
 
-  function_name                  = "${module.this.id}-webhook"
+  function_name                  = local.lambda_function_names.webhook
   description                    = "Octo-STS - Webhook validator for trust policy changes"
   role                           = aws_iam_role.lambda[0].arn
   handler                        = "bootstrap"
@@ -218,7 +226,7 @@ resource "aws_cloudwatch_log_group" "webhook" {
 }
 
 resource "aws_cloudwatch_log_group" "api_gateway" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.api_enabled ? 1 : 0
 
   name              = "/aws/apigateway/${module.this.id}"
   retention_in_days = var.lambda_log_retention_days
@@ -228,8 +236,200 @@ resource "aws_cloudwatch_log_group" "api_gateway" {
 
 # ============================================================= api gateway ===
 
+locals {
+  api_enabled      = local.enabled && var.api_gateway_config.enabled
+  domain_enabled   = local.api_enabled && var.custom_domain_config.domain_name != ""
+  http_api_enabled = local.api_enabled && var.http_api_enabled
+
+  lambda_function_names = {
+    sts     = "${module.this.id}-sts"
+    webhook = "${module.this.id}-webhook"
+  }
+
+  # Built from the function names so the API does not depend on the functions,
+  # whose STS_DOMAIN can be the API's own hostname.
+  lambda_invoke_arns = { for k, name in local.lambda_function_names : k =>
+    "arn:${local.aws_partition}:apigateway:${local.aws_region_name}:lambda:path/2015-03-31/functions/arn:${local.aws_partition}:lambda:${local.aws_region_name}:${local.aws_account_id}:function:${name}/invocations"
+  }
+
+  rest_api_routes = merge({
+    "ANY /sts/{proxy+}" = "sts"
+    "ANY /{proxy+}"     = "sts"
+    "ANY /webhook"      = "webhook"
+    "GET /"             = "webhook"
+    "GET /healthz"      = "webhook"
+    }, var.installer_config.enabled ? {
+    "GET /setup"          = "webhook"
+    "ANY /setup/{proxy+}" = "webhook"
+    "GET /callback"       = "webhook"
+  } : {})
+
+  rest_api_paths = {
+    for path in distinct([for route in keys(local.rest_api_routes) : split(" ", route)[1]]) : path => {
+      for route, fn in local.rest_api_routes :
+      (split(" ", route)[0] == "ANY" ? "x-amazon-apigateway-any-method" : lower(split(" ", route)[0])) => {
+        parameters = [for m in regexall("\\{([^}+]+)\\+?\\}", path) : {
+          name     = m[0]
+          in       = "path"
+          required = true
+          schema   = { type = "string" }
+        }]
+        "x-amazon-apigateway-integration" = {
+          type                 = "aws_proxy"
+          httpMethod           = "POST"
+          uri                  = local.lambda_invoke_arns[fn]
+          payloadFormatVersion = "1.0"
+        }
+      } if split(" ", route)[1] == path
+    }
+  }
+
+  rest_api_body = jsonencode({
+    openapi = "3.0.1"
+    info    = { title = module.this.id, version = "1.0" }
+    paths   = local.rest_api_paths
+  })
+
+  api_base_url = local.domain_enabled ? "https://${var.custom_domain_config.domain_name}" : (
+    local.api_enabled ? trimsuffix(aws_api_gateway_stage.this[0].invoke_url, "/") : null
+  )
+}
+
+resource "aws_api_gateway_rest_api" "this" {
+  count = local.api_enabled ? 1 : 0
+
+  name                         = module.this.id
+  description                  = "API Gateway for Octo-STS - Security Token Service for GitHub"
+  body                         = local.rest_api_body
+  binary_media_types           = ["*/*"]
+  disable_execute_api_endpoint = local.domain_enabled
+  security_policy              = var.api_gateway_config.security_policy
+  endpoint_access_mode         = var.api_gateway_config.endpoint_access_mode
+
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_deployment" "this" {
+  count = local.api_enabled ? 1 : 0
+
+  rest_api_id = aws_api_gateway_rest_api.this[0].id
+
+  triggers = {
+    redeployment = sha1(aws_api_gateway_rest_api.this[0].body)
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_api_gateway_stage" "this" {
+  count = local.api_enabled ? 1 : 0
+
+  rest_api_id   = aws_api_gateway_rest_api.this[0].id
+  deployment_id = aws_api_gateway_deployment.this[0].id
+  stage_name    = "default"
+
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.api_gateway[0].arn
+    format = jsonencode({
+      requestId         = "$context.requestId"
+      ip                = "$context.identity.sourceIp"
+      requestTime       = "$context.requestTime"
+      httpMethod        = "$context.httpMethod"
+      routeKey          = "$context.resourcePath"
+      status            = "$context.status"
+      protocol          = "$context.protocol"
+      responseLength    = "$context.responseLength"
+      integrationStatus = "$context.integration.status"
+    })
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_method_settings" "this" {
+  count = local.api_enabled ? 1 : 0
+
+  rest_api_id = aws_api_gateway_rest_api.this[0].id
+  stage_name  = aws_api_gateway_stage.this[0].stage_name
+  method_path = "*/*"
+
+  settings {
+    metrics_enabled        = false
+    logging_level          = "OFF"
+    throttling_burst_limit = -1
+    throttling_rate_limit  = -1
+  }
+}
+
+resource "aws_lambda_permission" "sts_rest_api" {
+  count = local.api_enabled ? 1 : 0
+
+  statement_id  = "AllowExecutionFromRestApi"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.sts[0].function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.this[0].execution_arn}/*"
+}
+
+resource "aws_lambda_permission" "webhook_rest_api" {
+  count = local.api_enabled ? 1 : 0
+
+  statement_id  = "AllowExecutionFromRestApi"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.webhook[0].function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_api_gateway_rest_api.this[0].execution_arn}/*"
+}
+
+# ----------------------------------------------------------- custom domain ---
+
+resource "aws_api_gateway_domain_name" "this" {
+  count = local.domain_enabled ? 1 : 0
+
+  domain_name              = var.custom_domain_config.domain_name
+  regional_certificate_arn = var.custom_domain_config.certificate_arn
+  security_policy          = var.api_gateway_config.security_policy
+  endpoint_access_mode     = var.api_gateway_config.endpoint_access_mode
+
+  endpoint_configuration {
+    types = ["REGIONAL"]
+  }
+
+  tags = module.this.tags
+}
+
+resource "aws_api_gateway_base_path_mapping" "this" {
+  count = local.domain_enabled ? 1 : 0
+
+  api_id      = aws_api_gateway_rest_api.this[0].id
+  stage_name  = aws_api_gateway_stage.this[0].stage_name
+  domain_name = aws_api_gateway_domain_name.this[0].domain_name
+}
+
+resource "aws_route53_record" "this" {
+  count = local.domain_enabled && var.custom_domain_config.zone_id != "" ? 1 : 0
+
+  zone_id = var.custom_domain_config.zone_id
+  name    = aws_api_gateway_domain_name.this[0].domain_name
+  type    = "A"
+
+  alias {
+    name                   = aws_api_gateway_domain_name.this[0].regional_domain_name
+    zone_id                = aws_api_gateway_domain_name.this[0].regional_zone_id
+    evaluate_target_health = false
+  }
+}
+
+# ========================================================= legacy http api ===
+
 resource "aws_apigatewayv2_api" "this" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   name          = module.this.id
   protocol_type = "HTTP"
@@ -246,7 +446,7 @@ resource "aws_apigatewayv2_api" "this" {
 }
 
 resource "aws_apigatewayv2_stage" "this" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id      = aws_apigatewayv2_api.this[0].id
   name        = var.api_gateway_config.stage_name
@@ -271,7 +471,7 @@ resource "aws_apigatewayv2_stage" "this" {
 }
 
 resource "aws_apigatewayv2_integration" "sts" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id                 = aws_apigatewayv2_api.this[0].id
   integration_type       = "AWS_PROXY"
@@ -280,7 +480,7 @@ resource "aws_apigatewayv2_integration" "sts" {
 }
 
 resource "aws_apigatewayv2_route" "sts_proxy" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "ANY /sts/{proxy+}"
@@ -288,7 +488,7 @@ resource "aws_apigatewayv2_route" "sts_proxy" {
 }
 
 resource "aws_apigatewayv2_route" "catch_all" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "ANY /{proxy+}"
@@ -296,7 +496,7 @@ resource "aws_apigatewayv2_route" "catch_all" {
 }
 
 resource "aws_apigatewayv2_integration" "webhook" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id                 = aws_apigatewayv2_api.this[0].id
   integration_type       = "AWS_PROXY"
@@ -305,7 +505,7 @@ resource "aws_apigatewayv2_integration" "webhook" {
 }
 
 resource "aws_apigatewayv2_route" "webhook" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "ANY /webhook"
@@ -313,7 +513,7 @@ resource "aws_apigatewayv2_route" "webhook" {
 }
 
 resource "aws_apigatewayv2_route" "root" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "GET /"
@@ -321,7 +521,7 @@ resource "aws_apigatewayv2_route" "root" {
 }
 
 resource "aws_apigatewayv2_route" "healthz" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "GET /healthz"
@@ -329,7 +529,7 @@ resource "aws_apigatewayv2_route" "healthz" {
 }
 
 resource "aws_apigatewayv2_route" "setup" {
-  count = local.enabled && var.api_gateway_config.enabled && var.installer_config.enabled ? 1 : 0
+  count = local.http_api_enabled && var.installer_config.enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "GET /setup"
@@ -337,7 +537,7 @@ resource "aws_apigatewayv2_route" "setup" {
 }
 
 resource "aws_apigatewayv2_route" "setup_proxy" {
-  count = local.enabled && var.api_gateway_config.enabled && var.installer_config.enabled ? 1 : 0
+  count = local.http_api_enabled && var.installer_config.enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "ANY /setup/{proxy+}"
@@ -345,7 +545,7 @@ resource "aws_apigatewayv2_route" "setup_proxy" {
 }
 
 resource "aws_apigatewayv2_route" "callback" {
-  count = local.enabled && var.api_gateway_config.enabled && var.installer_config.enabled ? 1 : 0
+  count = local.http_api_enabled && var.installer_config.enabled ? 1 : 0
 
   api_id    = aws_apigatewayv2_api.this[0].id
   route_key = "GET /callback"
@@ -353,7 +553,7 @@ resource "aws_apigatewayv2_route" "callback" {
 }
 
 resource "aws_lambda_permission" "sts" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   statement_id  = "AllowExecutionFromAPIGateway"
   action        = "lambda:InvokeFunction"
@@ -363,7 +563,7 @@ resource "aws_lambda_permission" "sts" {
 }
 
 resource "aws_lambda_permission" "webhook" {
-  count = local.enabled && var.api_gateway_config.enabled ? 1 : 0
+  count = local.http_api_enabled ? 1 : 0
 
   statement_id  = "AllowExecutionFromAPIGateway"
   action        = "lambda:InvokeFunction"
