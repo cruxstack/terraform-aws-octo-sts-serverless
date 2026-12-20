@@ -228,7 +228,7 @@ lambda_config = {
   memory_size                    = 256
   timeout                        = 30
   runtime                        = "provided.al2023"
-  architecture                   = "arm64" # the build targets arm64 only
+  architecture                   = "arm64" # or "x86_64"
   reserved_concurrent_executions = -1
   log_level                      = "info" # debug, info, warn or error
 }
@@ -255,8 +255,9 @@ nor `audience_pattern`.
 Terraform builds both functions with BuildKit from
 [`assets/lambda-functions/Dockerfile`](assets/lambda-functions/Dockerfile). It
 clones `distro_repo` at `distro_version`, which pulls in `octo-sts/app` as a Go
-module, and compiles the STS and webhook binaries for arm64. The build reruns
-only when those inputs, `force_rebuild_id` or the Dockerfile change, so with
+module, and compiles the STS and webhook binaries for
+`lambda_config.architecture`. The build reruns only when those inputs,
+`force_rebuild_id` or the Dockerfile change, so with
 `distro_version = "latest"`, change `force_rebuild_id` to pick up new commits.
 
 ## Upgrading from v1

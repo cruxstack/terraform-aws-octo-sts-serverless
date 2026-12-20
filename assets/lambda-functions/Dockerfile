@@ -4,6 +4,7 @@ FROM golang:1.27-alpine AS base
 
 ARG DISTRO_REPO=https://github.com/cruxstack/octo-sts-distros.git
 ARG DISTRO_VERSION=latest
+ARG TARGET_GOARCH=arm64
 
 # Allow Go to auto-download the toolchain version requested by the distros'
 # go.mod (e.g. a newer patch release than the base image ships).
@@ -28,12 +29,12 @@ WORKDIR /build/distros/cmd
 RUN go mod edit -replace github.com/cruxstack/octo-sts-distros/internal=/build/distros/internal \
     && go mod tidy
 
-RUN GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build \
+RUN GOOS=linux GOARCH=${TARGET_GOARCH} CGO_ENABLED=0 go build \
     -ldflags="-s -w" \
     -o /out/bootstrap-sts \
     ./lambda-sts
 
-RUN GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build \
+RUN GOOS=linux GOARCH=${TARGET_GOARCH} CGO_ENABLED=0 go build \
     -ldflags="-s -w" \
     -o /out/bootstrap-webhook \
     ./lambda-webhook
