@@ -1,465 +1,285 @@
 # terraform-aws-octo-sts-serverless
 
-This Terraform module deploys [Octo-STS](https://github.com/octo-sts/app) to AWS
-Lambda with an API Gateway REST API for webhook handling and token exchange.
+Terraform module to deploy [Octo-STS](https://github.com/octo-sts/app), a
+security token service that trades OIDC tokens for short-lived GitHub App
+tokens, on AWS Lambda behind an API Gateway REST API.
 
 ## Features
 
-- **Serverless Deployment** - Runs on AWS Lambda with an API Gateway REST API
-- **Post-Quantum TLS** - The REST API and its custom domain default to the
-  `SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09` security policy, which negotiates
-  hybrid post-quantum key exchange (X25519MLKEM768)
-- **Custom Domain** - Optional regional custom domain with a Route 53 alias
-  record
-- **Cost Optimized** - Uses ARM64 architecture by default for better
-  price/performance
-- **SSM Integration** - Environment variables can reference SSM Parameter Store
-  ARNs for automatic resolution at runtime
-- **Separate Functions** - STS and Webhook services run as separate Lambda
-  functions for independent scaling
-- **Setup Wizard** - Built-in web UI to create and configure your GitHub App
-  automatically
-- **Health Checks** - `/healthz` endpoint for load balancer and monitoring
-  integration
-
-## Architecture
-
-```
-                                    +------------------+
-                                    |   GitHub App     |
-                                    +--------+---------+
-                                             |
-                                             | Webhooks / OAuth
-                                             v
-                                  +----------+---------+
-                                  |    API Gateway     |
-                                  |    REST API        |
-                                  +----------+---------+
-                                             |
-        +------------------------------------+---------------------------+
-        |                                    |                           |
-        |  /sts/*                            |  /webhook                 |  /setup/*
-        |  /{proxy+}                         |  /healthz                 |  /callback
-        |                                    |  /                        |
-        v                                    v                           |
-+-------+--------+                  +--------+--------+                  |
-| Lambda (STS)   |                  | Lambda (Webhook)|<-----------------+
-| Token Exchange |                  | + Installer     |
-+-------+--------+                  +--------+--------+
-        |                                    |
-        +----------------+-------------------+
-                         |
-                         v
-                  +------+------+
-                  |  GitHub API |
-                  +-------------+
-                         |
-                         v
-               +---------+---------+
-               | SSM Parameter     |
-               | Store (secrets)   |
-               +-------------------+
-```
+- Serverless and pay-per-use, with nothing to patch or keep running
+- TLS 1.3 with hybrid post-quantum key exchange by default
+- Optional custom domain, with a Route 53 alias record when given a zone
+- Setup wizard that creates the GitHub App and saves its credentials to SSM
+- GitHub App secrets can stay in SSM Parameter Store, referenced by ARN
+- Org-wide trust policies, allowed OIDC issuers and required app pins
+- Pin an Octo-STS distros release, or build from the tip of its main branch
 
 ## Usage
 
-### Quick Start with Setup Wizard (Recommended)
-
-The easiest way to get started is using the built-in setup wizard. This deploys
-the infrastructure first, then guides you through creating the GitHub App via a
-web UI. The wizard needs a custom domain (see
-[With a Custom Domain](#with-a-custom-domain)).
-
 ```hcl
 module "octo_sts" {
-  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.0.0"
+  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.x.x"
 
   name = "octo-sts"
 
-  # Point to SSM parameters (will be created by the setup wizard)
   github_app_config = {
-    app_id         = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/prod/GITHUB_APP_ID"
-    private_key    = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/prod/GITHUB_APP_PRIVATE_KEY"
-    webhook_secret = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/prod/GITHUB_WEBHOOK_SECRET"
+    app_id      = "123456"
+    private_key = var.github_app_private_key
   }
 
   custom_domain_config = {
     domain_name     = "sts.example.com"
-    certificate_arn = "arn:aws:acm:us-east-1:123456789:certificate/..."
-    zone_id         = "Z0123456789"
+    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012"
+    zone_id         = "Z0123456789ABCDEFGHIJ"
+  }
+}
+```
+
+The machine running Terraform needs Docker or another BuildKit endpoint, which
+builds the Lambda functions. The certificate must be in the module's region, and
+the region's API Gateway account settings must name a CloudWatch Logs role
+(`aws_api_gateway_account`), or creating the stage fails.
+
+Set the GitHub App's webhook URL and secret from the `webhook_url` and
+`webhook_secret` outputs. Callers pass the custom domain as the `domain` input
+of the [octo-sts action](https://github.com/octo-sts/action). See
+[`examples/`](examples) for the setup wizard, SSM and no-domain setups.
+
+## Inputs
+
+This module also accepts the [`cloudposse/label/null`](https://registry.terraform.io/modules/cloudposse/label/null/latest) context inputs, such as `name`, `tags` and `context`.
+
+| Name | Description | Type | Default | Required |
+| --- | --- | --- | --- | --- |
+| `github_app_config` | GitHub App configuration. Private key and webhook secret values can be SSM ARNs for automatic resolution at runtime. When installer_config.enabled is true, or it is false with ssm_parameter_prefix set, these can be empty as credentials are read from the prefix. | `object` | `{}` | no |
+| `custom_domain_config` | Custom domain for the REST API. When set, the execute-api endpoint is disabled and the domain is the default STS domain. | `object` | `{}` | no |
+| `installer_config` | Configuration for the GitHub App setup wizard. When enabled, the Lambda serves an installer UI at /setup that guides users through creating a GitHub App and saves credentials to AWS SSM Parameter Store. When enabled: - /setup serves the installer UI - /callback handles GitHub OAuth redirects - / redirects to /setup until the GitHub App is configured - Credentials are automatically saved to SSM Parameter Store After setup is complete, disable the installer by setting enabled=false and redeploying. Credentials keep loading from ssm_parameter_prefix unless github_app_config.app_id is set. | `object` | `{}` | no |
+| `sts_config` | STS service configuration. | `object` | `{}` | no |
+| `webhook_config` | Webhook service configuration. | `object` | `{}` | no |
+| `ssm_parameter_arns` | List of SSM Parameter Store ARNs that Lambda functions can access for secrets resolution at runtime. | `list(string)` | `[]` | no |
+| `api_gateway_config` | Configuration for the API Gateway REST API. | `object` | `{}` | no |
+| `lambda_config` | Configuration for the Lambda functions. | `object` | `{}` | no |
+| `lambda_environment_variables` | Additional environment variables for Lambda functions. Values can be SSM ARNs for automatic resolution at runtime. | `map(string)` | `{}` | no |
+| `lambda_log_retention_days` | Number of days to retain Lambda function logs in CloudWatch Logs. | `number` | `30` | no |
+| `kms_key_arn` | KMS key ARN for encrypting CloudWatch Logs. If not provided, AWS managed keys are used. | `string` | `null` | no |
+| `distro_version` | Version of Octo-STS distros to deploy. Use 'latest' for main branch or a specific version tag. | `string` | `"latest"` | no |
+| `force_rebuild_id` | Change this value to force rebuilding Lambda artifacts. | `string` | `""` | no |
+| `http_api_enabled` | Keep the legacy API Gateway HTTP API next to the REST API so callers can move to the new URL before it is removed. Its hostname is accepted as an STS audience while enabled. | `bool` | `false` | no |
+
+See the [registry](https://registry.terraform.io/modules/cruxstack/octo-sts-serverless/aws/latest?tab=inputs)
+for every input.
+
+## Outputs
+
+| Name | Description |
+| --- | --- |
+| `api_gateway_arn` | ARN of the API Gateway REST API |
+| `api_gateway_endpoint` | Base URL of the API Gateway REST API: the custom domain URL when set, otherwise the stage invoke URL |
+| `api_gateway_execution_arn` | Execution ARN of the API Gateway REST API |
+| `api_gateway_id` | ID of the API Gateway REST API |
+| `cloudwatch_log_group_sts_arn` | ARN of the CloudWatch Log Group for STS Lambda |
+| `cloudwatch_log_group_sts_name` | Name of the CloudWatch Log Group for STS Lambda |
+| `cloudwatch_log_group_webhook_arn` | ARN of the CloudWatch Log Group for Webhook Lambda |
+| `cloudwatch_log_group_webhook_name` | Name of the CloudWatch Log Group for Webhook Lambda |
+| `custom_domain_regional_domain_name` | Regional domain name to alias the custom domain to when DNS is managed elsewhere |
+| `custom_domain_regional_zone_id` | Hosted zone ID of the custom domain's regional domain name |
+| `healthz_url` | URL for health check endpoint |
+| `http_api_endpoint` | Base URL of the legacy API Gateway HTTP API (only when http_api_enabled is true) |
+| `lambda_role_arn` | ARN of the IAM role used by Lambda functions |
+| `lambda_role_name` | Name of the IAM role used by Lambda functions |
+| `lambda_sts_function_arn` | ARN of the STS Lambda function |
+| `lambda_sts_function_invoke_arn` | Invoke ARN of the STS Lambda function |
+| `lambda_sts_function_name` | Name of the STS Lambda function |
+| `lambda_sts_function_qualified_arn` | Qualified ARN of the STS Lambda function |
+| `lambda_webhook_function_arn` | ARN of the Webhook Lambda function |
+| `lambda_webhook_function_invoke_arn` | Invoke ARN of the Webhook Lambda function |
+| `lambda_webhook_function_name` | Name of the Webhook Lambda function |
+| `lambda_webhook_function_qualified_arn` | Qualified ARN of the Webhook Lambda function |
+| `setup_url` | URL for the setup wizard (only available when installer is enabled) |
+| `sts_additional_domains` | More domains accepted as the token audience, including the legacy HTTP API hostname while http_api_enabled is true |
+| `sts_domain` | The STS domain used for audience validation |
+| `sts_url` | Full URL for STS token exchange endpoint |
+| `webhook_secret` | Webhook secret to configure in GitHub App (generated if not provided) |
+| `webhook_url` | Full webhook URL to configure in GitHub App settings |
+
+## Routes
+
+The REST API sends each route to one of two Lambda functions.
+
+| Route | Function | Purpose |
+| --- | --- | --- |
+| `ANY /sts/{proxy+}` | STS | Token exchange, such as `/sts/exchange` |
+| `ANY /{proxy+}` | STS | Catch-all |
+| `ANY /webhook` | Webhook | GitHub App webhooks |
+| `GET /healthz` | Webhook | Health check |
+| `GET /` | Webhook | Redirects to `/setup` until the app is set up, else 404 |
+| `GET /setup`, `ANY /setup/{proxy+}` | Webhook | Setup wizard, only with the installer enabled |
+| `GET /callback` | Webhook | GitHub redirect after app creation, only with the installer enabled |
+
+The API sends every request body to the functions base64 encoded. Stage
+throttling stays at the account defaults, execution logging is off, and access
+logs go to CloudWatch Logs.
+
+## Custom domain
+
+The REST API's invoke URL ends in its stage (`/default`). The octo-sts action
+calls `https://<domain>/sts/exchange`, and the setup wizard builds its callback
+URL from the request host, so both need a custom domain.
+
+With a custom domain, the module disables the `execute-api` endpoint and maps
+the domain to the stage with no base path, using the `api_gateway_config`
+security policy and access mode. The domain becomes the STS domain (the token
+audience) unless `sts_config.domain` is set. With `zone_id` set, the module
+creates the Route 53 alias record; otherwise point the hostname at the
+`custom_domain_regional_domain_name` output.
+
+## Setup wizard
+
+The wizard creates the GitHub App from a web page and saves its credentials to
+SSM Parameter Store, so Terraform never holds them.
+
+```hcl
+module "octo_sts" {
+  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.x.x"
+
+  name = "octo-sts"
+
+  custom_domain_config = {
+    domain_name     = "sts.example.com"
+    certificate_arn = "arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012"
+    zone_id         = "Z0123456789ABCDEFGHIJ"
   }
 
-  # Enable the setup wizard
   installer_config = {
     enabled              = true
     ssm_parameter_prefix = "/octo-sts/prod/"
   }
-
-  # Grant Lambda access to SSM parameters
-  ssm_parameter_arns = [
-    "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/prod/*"
-  ]
-}
-
-output "setup_url" {
-  value = module.octo_sts.setup_url
 }
 ```
 
-After `terraform apply`:
+After `terraform apply`, open the `setup_url` output, follow the wizard to
+create the app, then install it on your organizations.
 
-1. Open the `setup_url` output in your browser
-2. Follow the wizard to create your GitHub App
-3. Install the GitHub App on your organization(s)
-4. Optionally disable the installer by setting
-   `installer_config.enabled = false` and redeploying
+The wizard writes `SecureString` parameters under the prefix: `GITHUB_APP_ID`,
+`GITHUB_APP_PRIVATE_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_CLIENT_ID`,
+`GITHUB_CLIENT_SECRET`, `GITHUB_APP_SLUG`, `GITHUB_APP_HTML_URL`, `STS_DOMAIN`
+and `GITHUB_APP_INSTALLER_ENABLED`. The module grants the functions read and
+write access to the prefix and reads the credentials from it, ignoring
+`github_app_config`.
 
-### Basic Usage (Pre-existing GitHub App)
-
-If you already have a GitHub App configured:
-
-```hcl
-module "octo_sts" {
-  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.0.0"
-
-  name = "octo-sts"
-
-  github_app_config = {
-    app_id      = "123456"
-    private_key = var.github_app_private_key
-    # webhook_secret is auto-generated if not provided
-  }
-
-  sts_config = {
-    domain = ""  # Empty = use the custom domain, else the API Gateway endpoint hostname
-  }
-}
-```
-
-### With a Custom Domain
-
-The REST API's invoke URL includes its stage (`/default`), so the
-[octo-sts action](https://github.com/octo-sts/action), which calls
-`https://<domain>/sts/exchange`, and the setup wizard, which builds its callback
-URL from the request host, need a custom domain. The ACM certificate must be in
-the module's region. With `zone_id` set, the module creates the Route 53 alias
-record; otherwise point the hostname at the `custom_domain_regional_domain_name`
-output.
-
-```hcl
-module "octo_sts" {
-  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.0.0"
-
-  name = "octo-sts"
-
-  github_app_config = {
-    app_id      = "123456"
-    private_key = var.github_app_private_key
-  }
-
-  custom_domain_config = {
-    domain_name     = "sts.example.com"
-    certificate_arn = "arn:aws:acm:us-east-1:123456789:certificate/..."
-    zone_id         = "Z0123456789"
-  }
-}
-```
-
-With a custom domain the `execute-api` endpoint is disabled and the domain is
-the STS domain (the token audience) unless `sts_config.domain` is set.
-
-### With SSM Parameter Store
-
-Store secrets in SSM Parameter Store and reference them by ARN:
-
-```hcl
-module "octo_sts" {
-  source = "github.com/cruxstack/terraform-aws-octo-sts-serverless?ref=v2.0.0"
-
-  name = "octo-sts"
-
-  github_app_config = {
-    app_id      = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/GITHUB_APP_ID"
-    private_key = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/GITHUB_APP_PRIVATE_KEY"
-  }
-
-  # Grant Lambda access to SSM parameters
-  ssm_parameter_arns = [
-    "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/*"
-  ]
-}
-```
-
-## Inputs
-
-| Name                           | Description                    | Type           | Default    | Required |
-| ------------------------------ | ------------------------------ | -------------- | ---------- | :------: |
-| `name`                         | Name for the resources         | `string`       | n/a        |   yes    |
-| `github_app_config`            | GitHub App configuration       | `object`       | n/a        |   yes    |
-| `sts_config`                   | STS service configuration      | `object`       | `{}`       |    no    |
-| `webhook_config`               | Webhook service configuration  | `object`       | `{}`       |    no    |
-| `installer_config`             | Setup wizard configuration     | `object`       | `{}`       |    no    |
-| `lambda_config`                | Lambda function configuration  | `object`       | `{}`       |    no    |
-| `lambda_log_retention_days`    | CloudWatch log retention       | `number`       | `30`       |    no    |
-| `lambda_environment_variables` | Additional env vars            | `map(string)`  | `{}`       |    no    |
-| `api_gateway_config`           | API Gateway configuration      | `object`       | `{}`       |    no    |
-| `custom_domain_config`         | Custom domain for the REST API | `object`       | `{}`       |    no    |
-| `http_api_enabled`             | Keep the legacy HTTP API       | `bool`         | `false`    |    no    |
-| `ssm_parameter_arns`           | SSM Parameter ARNs for Lambda  | `list(string)` | `[]`       |    no    |
-| `distro_repo`                  | Distros repository URL         | `string`       | (default)  |    no    |
-| `distro_version`               | Distros version to deploy      | `string`       | `"latest"` |    no    |
-| `force_rebuild_id`             | Force rebuild Lambda artifacts | `string`       | `""`       |    no    |
-| `api_gateway_cors_config`      | CORS configuration             | `object`       | `{}`       |    no    |
-| `kms_key_arn`                  | KMS key for CloudWatch Logs    | `string`       | `null`     |    no    |
-
-### GitHub App Config
-
-```hcl
-github_app_config = {
-  app_id         = string  # GitHub App ID (required when installer disabled)
-  private_key    = string  # GitHub App private key PEM (required when installer disabled) - can be SSM ARN
-  webhook_secret = string  # Webhook secret (optional) - auto-generated if not provided
-}
-```
-
-When `installer_config.enabled = true`, these values can be omitted as
-credentials will be created via the setup wizard and stored in SSM.
-
-### STS Config
-
-```hcl
-sts_config = {
-  domain             = string        # Domain for audience validation (optional). If empty, uses the custom domain, else the API Gateway endpoint hostname
-  additional_domains = list(string)  # More domains accepted as the audience (optional), such as a previous hostname while callers move
-  org_policy_repo    = string        # Repository holding org-scoped trust policies (optional). If empty, uses `.github`
-  policy_dir         = string        # Directory holding trust policies (optional). If empty, uses `.github/chainguard`
-  allowed_issuers    = list(string)  # OIDC issuers allowed to exchange tokens (optional). If empty, any issuer a policy names
-  require_app_pin    = bool          # Refuse policies that don't pin this app with `app` or `app_pattern` (default: false)
-}
-```
-
-`additional_domains` are passed to the STS as `STS_ADDITIONAL_DOMAINS`. They
-only apply to trust policies that set neither `audience` nor `audience_pattern`.
-While `http_api_enabled` is true, the legacy HTTP API hostname is added
-automatically.
-
-### Webhook Config
-
-```hcl
-webhook_config = {
-  organization_filter = string  # Comma-separated list of orgs to process (optional). Empty means process all.
-}
-```
-
-### Installer Config
-
-```hcl
-installer_config = {
-  enabled              = bool    # Enable the setup wizard (default: false)
-  ssm_parameter_prefix = string  # SSM prefix, e.g., "/octo-sts/prod/"
-                                 # (required when enabled)
-  kms_key_id           = string  # KMS key for SSM encryption (optional)
-  github_url           = string  # GitHub URL for GHES
-                                 # (default: "https://github.com")
-  github_org           = string  # Organization to create app under (optional)
-}
-```
-
-When the installer is enabled:
-
-- `/setup` serves the setup wizard UI
-- `/callback` handles GitHub OAuth redirects after app creation
-- `/` redirects to `/setup` until the GitHub App is configured
-- Credentials are automatically saved to SSM Parameter Store
-
-**Disabling the installer:** After setup is complete, set
-`installer_config.enabled = false` and redeploy, keeping `ssm_parameter_prefix`
-set. This removes the `/setup` and `/callback` routes and the SSM write
-permission, and the Lambdas keep reading the stored credentials from the prefix
-(unless `github_app_config.app_id` is set).
+When setup is done, set `installer_config.enabled = false`, keep
+`ssm_parameter_prefix`, and apply. This removes the `/setup` and `/callback`
+routes and the SSM write permission. The functions keep reading the credentials
+from the prefix unless `github_app_config.app_id` is set.
 
 The success page's "Disable Installer" button only sets
 `GITHUB_APP_INSTALLER_ENABLED=false` in SSM, which stops `/` from redirecting to
-`/setup`. `/callback` stays reachable and still saves the credentials for any
+`/setup`. `/callback` stays reachable and still saves credentials for any
 app-manifest code it receives, so prefer the Terraform setting.
 
-### Lambda Config
+## Secrets in SSM Parameter Store
+
+Any `github_app_config` or `lambda_environment_variables` value can be an SSM
+parameter ARN. The functions resolve it at cold start. Grant read access with
+`ssm_parameter_arns`:
 
 ```hcl
+github_app_config = {
+  app_id      = "arn:aws:ssm:us-east-1:123456789012:parameter/octo-sts/GITHUB_APP_ID"
+  private_key = "arn:aws:ssm:us-east-1:123456789012:parameter/octo-sts/GITHUB_APP_PRIVATE_KEY"
+}
+
+ssm_parameter_arns = ["arn:aws:ssm:us-east-1:123456789012:parameter/octo-sts/*"]
+```
+
+## Configuration objects
+
+The object inputs and their defaults:
+
+```hcl
+github_app_config = {
+  app_id         = "" # needed unless the installer's SSM prefix supplies it
+  private_key    = "" # PEM private key
+  webhook_secret = "" # generated when empty
+}
+
+sts_config = {
+  domain             = ""    # token audience; empty means the custom domain, else the API hostname
+  additional_domains = []    # more accepted audiences, such as an old hostname while callers move
+  org_policy_repo    = ""    # repository with org-wide trust policies; empty means `.github`
+  policy_dir         = ""    # trust policy directory; empty means `.github/chainguard`
+  allowed_issuers    = []    # OIDC issuers allowed to exchange tokens; empty means any a policy names
+  require_app_pin    = false # refuse policies that don't pin this app with `app` or `app_pattern`
+}
+
+webhook_config = {
+  organization_filter = "" # comma-separated organizations to process; empty means all
+}
+
+installer_config = {
+  enabled              = false
+  ssm_parameter_prefix = ""                   # required when enabled, such as "/octo-sts/prod/"
+  kms_key_id           = ""                   # KMS key for the SSM parameters
+  github_url           = "https://github.com" # change for GitHub Enterprise Server
+  github_org           = ""                   # organization to create the app under; empty means a personal account
+}
+
 lambda_config = {
-  memory_size                    = number  # Memory in MB (default: 256)
-  timeout                        = number  # Timeout in seconds (default: 30)
-  runtime                        = string  # Runtime (default: "provided.al2023")
-  architecture                   = string  # CPU arch (default: "arm64")
-  reserved_concurrent_executions = number  # Reserved concurrency (default: -1)
+  memory_size                    = 256
+  timeout                        = 30
+  runtime                        = "provided.al2023"
+  architecture                   = "arm64" # the build targets arm64 only
+  reserved_concurrent_executions = -1
+  log_level                      = "info" # debug, info, warn or error
 }
-```
 
-### API Gateway Config
-
-```hcl
 api_gateway_config = {
-  enabled              = bool    # Enable API Gateway (default: true)
-  stage_name           = string  # Stage of the legacy HTTP API (default: "$default"). The REST API stage is `default`
-  security_policy      = string  # TLS security policy for the REST API and custom domain
-                                 # (default: "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09")
-  endpoint_access_mode = string  # BASIC or STRICT (default: "BASIC")
+  enabled              = true
+  security_policy      = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09" # REST API and custom domain
+  endpoint_access_mode = "BASIC"                                    # BASIC or STRICT
+  stage_name           = "$default"                                 # legacy HTTP API only
 }
-```
 
-The REST API sends every request body to the Lambdas base64 encoded
-(`binaryMediaTypes = ["*/*"]`), which the Lambda code decodes. Stage throttling
-is left at the account defaults and execution logging is off.
-
-REST API access logs need the region's API Gateway account settings to name a
-CloudWatch Logs role (`aws_api_gateway_account`). HTTP APIs did not, so set it
-before upgrading if the region has none, or creating the stage fails.
-
-### Custom Domain Config
-
-```hcl
 custom_domain_config = {
-  domain_name     = string  # Hostname, e.g. "sts.example.com" (optional)
-  certificate_arn = string  # ACM certificate ARN in the module's region (required with domain_name)
-  zone_id         = string  # Route 53 hosted zone ID for an alias record (optional)
+  domain_name     = "" # empty means no custom domain
+  certificate_arn = "" # ACM certificate in the module's region; required with domain_name
+  zone_id         = "" # Route 53 zone for an alias record; empty means DNS is managed elsewhere
 }
 ```
 
-The domain uses the `api_gateway_config` security policy and endpoint access
-mode and maps to the REST API stage without a base path.
+`additional_domains` only apply to trust policies that set neither `audience`
+nor `audience_pattern`.
 
-### API Gateway CORS Config
+## Lambda builds
 
-Applies to the legacy HTTP API only. The REST API sends preflight requests to
-the Lambdas and sets no CORS headers; Octo-STS is not called from browsers.
+Terraform builds both functions with BuildKit from
+[`assets/lambda-functions/Dockerfile`](assets/lambda-functions/Dockerfile). It
+clones `distro_repo` at `distro_version`, which pulls in `octo-sts/app` as a Go
+module, and compiles the STS and webhook binaries for arm64. The build reruns
+only when those inputs, `force_rebuild_id` or the Dockerfile change, so with
+`distro_version = "latest"`, change `force_rebuild_id` to pick up new commits.
 
-```hcl
-api_gateway_cors_config = {
-  allow_origins = list(string)  # Allowed origins (default: ["*"])
-  allow_methods = list(string)  # Allowed HTTP methods
-                                # (default: ["POST", "GET", "OPTIONS"])
-  allow_headers = list(string)  # Allowed headers (see variables.tf)
-  max_age       = number        # Preflight cache max age (default: 300)
-}
-```
-
-## Outputs
-
-| Name                                 | Description                                           |
-| ------------------------------------ | ----------------------------------------------------- |
-| `api_gateway_endpoint`               | Base URL of the REST API (custom domain or stage URL) |
-| `api_gateway_id`                     | ID of the REST API                                    |
-| `api_gateway_arn`                    | ARN of the REST API                                   |
-| `api_gateway_execution_arn`          | Execution ARN of the REST API                         |
-| `custom_domain_regional_domain_name` | Alias target for the custom domain                    |
-| `custom_domain_regional_zone_id`     | Hosted zone ID of the alias target                    |
-| `http_api_endpoint`                  | Legacy HTTP API URL (when enabled)                    |
-| `webhook_url`                        | Webhook URL for GitHub App settings                   |
-| `sts_url`                            | URL for STS token exchange endpoint                   |
-| `sts_domain`                         | STS domain for audience validation                    |
-| `sts_additional_domains`             | Other accepted audience domains                       |
-| `webhook_secret`                     | Webhook secret (generated if not set)                 |
-| `setup_url`                          | Setup wizard URL (when enabled)                       |
-| `healthz_url`                        | Health check endpoint URL                             |
-| `lambda_sts_function_arn`            | ARN of the STS Lambda function                        |
-| `lambda_sts_function_name`           | Name of the STS Lambda function                       |
-| `lambda_webhook_function_arn`        | ARN of the Webhook Lambda function                    |
-| `lambda_webhook_function_name`       | Name of the Webhook Lambda function                   |
-| `lambda_role_arn`                    | ARN of the IAM role for Lambda                        |
-| `lambda_role_name`                   | Name of the IAM role for Lambda                       |
-
-## API Endpoints
-
-| Route             | Method | Lambda  | Description                            |
-| ----------------- | ------ | ------- | -------------------------------------- |
-| `/sts/{proxy+}`   | ANY    | STS     | Token exchange service routes          |
-| `/webhook`        | ANY    | Webhook | GitHub webhook endpoint                |
-| `/healthz`        | GET    | Webhook | Health check endpoint                  |
-| `/setup`          | GET    | Webhook | Setup wizard UI (when enabled)         |
-| `/setup/{proxy+}` | ANY    | Webhook | Setup wizard sub-routes (when enabled) |
-| `/callback`       | GET    | Webhook | GitHub OAuth callback (when enabled)   |
-| `/`               | GET    | Webhook | Root (redirects to /setup or 404)      |
-| `/{proxy+}`       | ANY    | STS     | Catch-all fallback to STS              |
-
-## Upgrading from v1 (HTTP API)
+## Upgrading from v1
 
 v2 replaces the API Gateway HTTP API with a REST API, because HTTP APIs only
 offer the `TLS_1_2` security policy. The new API has a new URL, and its hostname
-becomes the default STS domain (token audience). To move without downtime:
+becomes the default STS domain. To move without downtime:
 
-1. Rebuild the Lambdas from an `octo-sts-distros` release that accepts REST API
-   events: set `distro_version` to it, or change `force_rebuild_id` when
-   `distro_version` is `latest`. The build only reruns when these inputs or the
-   Dockerfile change.
+1. Rebuild the functions from an `octo-sts-distros` release that accepts REST
+   API events: set `distro_version` to it, or change `force_rebuild_id` when
+   `distro_version` is `latest`.
 2. Make sure the region's API Gateway account settings name a CloudWatch Logs
-   role (see [API Gateway Config](#api-gateway-config)).
+   role. HTTP APIs did not need one.
 3. Apply with `http_api_enabled = true` and, ideally, a `custom_domain_config`.
    The HTTP API keeps its resource addresses and URL, and its hostname is
-   accepted as an STS audience next to the new domain.
+   accepted as an STS audience next to the new domain. `api_gateway_cors_config`
+   and `api_gateway_config.stage_name` apply to it only.
 4. Point the GitHub App webhook at the new `webhook_url` and move callers to the
-   new domain (the `domain` input of the octo-sts action).
+   new domain.
 5. Remove `http_api_enabled` and apply again to delete the HTTP API.
 
 If `sts_config.domain` was set before, the audience does not change.
 
-## SSM ARN Resolution
-
-Environment variables that contain SSM Parameter Store ARNs are automatically
-resolved at Lambda cold start. This allows you to:
-
-1. Store secrets securely in SSM Parameter Store
-2. Reference them by ARN in Terraform
-3. Lambda automatically fetches the actual values at runtime
-
-ARN format: `arn:aws:ssm:<region>:<account>:parameter/<path>`
-
-Example:
-
-```hcl
-github_app_config = {
-  app_id      = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/GITHUB_APP_ID"
-  private_key = "arn:aws:ssm:us-east-1:123456789:parameter/octo-sts/GITHUB_APP_PRIVATE_KEY"
-}
-```
-
-### SSM Parameters Created by Setup Wizard
-
-When using the setup wizard (`installer_config.enabled = true`), the following
-SSM parameters are created automatically under the configured prefix:
-
-| Parameter                      | Description                         |
-| ------------------------------ | ----------------------------------- |
-| `GITHUB_APP_ID`                | GitHub App ID                       |
-| `GITHUB_WEBHOOK_SECRET`        | Webhook secret for signature check  |
-| `GITHUB_CLIENT_ID`             | GitHub OAuth client ID              |
-| `GITHUB_CLIENT_SECRET`         | GitHub OAuth client secret          |
-| `GITHUB_APP_PRIVATE_KEY`       | GitHub App private key (PEM format) |
-| `GITHUB_APP_SLUG`              | GitHub App slug (optional)          |
-| `GITHUB_APP_HTML_URL`          | GitHub App URL (optional)           |
-| `STS_DOMAIN`                   | STS domain for audience (optional)  |
-| `GITHUB_APP_INSTALLER_ENABLED` | Set to "false" when disabled        |
-
-All parameters are stored as `SecureString` type with encryption.
-
-## Requirements
-
-| Name      | Version   |
-| --------- | --------- |
-| terraform | >= 1.3    |
-| aws       | >= 6.53.0 |
-
-## Building
-
-The Lambda functions are built using Docker during Terraform apply. The build
-process:
-
-1. Clones the Octo-STS distros repository (`distro_repo` / `distro_version`)
-2. Fetches the `octo-sts/app` dependency via Go modules
-3. Builds the Lambda wrapper binaries for ARM64
-4. Packages them as ZIP files for Lambda deployment
-
-To force a rebuild, change the `force_rebuild_id` variable.
-
 ## License
 
-MIT Licensed. See [LICENSE](./LICENSE) for full details.
+Apache-2.0. See [LICENSE](LICENSE).
