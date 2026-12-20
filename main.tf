@@ -103,11 +103,13 @@ locals {
   lambda_build_args = {
     DISTRO_VERSION = var.distro_version
     DISTRO_REPO    = var.distro_repo
+    TARGET_GOARCH  = var.lambda_config.architecture == "x86_64" ? "amd64" : "arm64"
   }
 
   # Force a rebuild when the build inputs or the force_rebuild_id change. The
   # build context itself is tracked via the buildkit_context digest.
   lambda_build_triggers = {
+    architecture     = var.lambda_config.architecture
     context          = data.buildkit_context.lambda.digest
     distro_repo      = var.distro_repo
     distro_version   = var.distro_version
